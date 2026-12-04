@@ -12,7 +12,7 @@ The application is designed for an interactive review loop: choose a file, run a
 - **Deep debugging**: Focus an investigation on functional bugs, logical errors, runtime failures, and edge cases.
 - **Refactor previews**: Open a suggested replacement in an inline diff view so the original code can be compared with the proposed change.
 - **Multi-file workspace**: Keep several uploaded files available in the sidebar and switch between them while working.
-- **Configurable review behavior**: Settings include automatic non-breaking fixes and deeper debugging analysis options.
+- **Configurable review behavior**: Settings can prepare a low-severity style refactor preview after analysis and enable deeper debugging.
 
 ## How a review works
 
@@ -48,7 +48,7 @@ api/index.js        Vercel serverless entry point
 
 ### Prerequisites
 
-- Node.js 18 or newer
+- Node.js 22.12 or newer
 - npm
 - A PostgreSQL database, such as a Supabase PostgreSQL project
 - A Google Gemini API key
@@ -79,7 +79,7 @@ GOOGLE_CLIENT_SECRET=your_google_client_secret
 APP_URL=http://localhost:3000
 ```
 
-The application creates the `users` table when it first connects to PostgreSQL. Never commit `.env` files or API keys to the repository.
+The application creates the `users` table when it first needs PostgreSQL. For a Supabase database on an IPv4-only network, use the session pooler connection string. To configure a custom root certificate, add `sslmode=verify-full` and `sslrootcert` to `DATABASE_URL`. Set `GEMINI_MODEL` to override the default `gemini-3.6-flash`. Never commit `.env` files or API keys to the repository.
 
 ### Run the development server
 
@@ -87,7 +87,7 @@ The application creates the `users` table when it first connects to PostgreSQL. 
 npm run dev
 ```
 
-Open `http://localhost:3000` in a browser. The development server runs Express and Vite together and starts the database initialization on launch.
+Open `http://localhost:3000` in a browser. The development server runs Express and Vite together.
 
 ## Available scripts
 
@@ -96,9 +96,9 @@ Open `http://localhost:3000` in a browser. The development server runs Express a
 | `npm run dev` | Start the development server with Vite middleware |
 | `npm run lint` | Run the TypeScript compiler without emitting files |
 | `npm run build` | Build the client and bundled production server |
-| `npm run preview` | Preview the Vite client build locally |
+| `npm run preview` | Preview the production build with its API locally |
 | `npm run start` | Start the bundled production server |
-| `npm run clean` | Remove the `dist` directory |
+| `npm run clean` | Remove the client and server build directories |
 
 ## API endpoints
 
@@ -111,7 +111,7 @@ The API is served by the same Express application as the development client.
 - `GET /api/auth/external/url` - Create the Google OAuth URL
 - `POST /api/analyze` - Analyze a source file with Gemini
 - `POST /api/debug` - Debug a source file with Gemini
-- `GET /api/debug/health` - Inspect database and environment configuration
+- `GET /api/debug/health` - Check whether PostgreSQL is ready
 
 The analysis and debugging endpoints require an authenticated session.
 
@@ -124,7 +124,7 @@ npm run build
 npm run start
 ```
 
-The repository also includes Vercel configuration in `vercel.json`. Set all required environment variables in the deployment provider, including `DATABASE_URL`, `GEMINI_API_KEY`, and a strong `JWT_SECRET`. Configure the Google OAuth callback as `<APP_URL>/auth/callback` when Google sign-in is enabled.
+The repository also includes Vercel configuration in `vercel.json`. Set all required environment variables in the deployment provider, including `DATABASE_URL`, `GEMINI_API_KEY`, and a strong `JWT_SECRET`. Set `APP_URL` to your public HTTPS origin when deploying behind a TLS-terminating proxy. Configure the Google OAuth callback as `<APP_URL>/auth/callback` when Google sign-in is enabled.
 
 ## License
 
