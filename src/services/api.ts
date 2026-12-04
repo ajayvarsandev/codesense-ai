@@ -1,4 +1,4 @@
-import { ReviewResult } from './geminiService';
+import type { ReviewResult } from '../types';
 
 const requestReview = async (
   endpoint: string,
