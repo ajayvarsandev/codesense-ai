@@ -1,17 +1,13 @@
 import { motion, AnimatePresence } from 'motion/react';
 import { Settings, X } from 'lucide-react';
 import { cn } from '../lib/utils';
-
-export interface AppSettings {
-  autoFix: boolean;
-  deepDebug: boolean;
-}
+import type { ReviewOptions } from '../types';
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
-  settings: AppSettings;
-  onUpdate: (key: keyof AppSettings, value: boolean) => void;
+  settings: ReviewOptions;
+  onUpdate: (key: keyof ReviewOptions, value: boolean) => void;
 }
 
 export function SettingsModal({ isOpen, onClose, settings, onUpdate }: SettingsModalProps) {
@@ -32,16 +28,16 @@ export function SettingsModal({ isOpen, onClose, settings, onUpdate }: SettingsM
               {(['autoFix', 'deepDebug'] as const).map(key => (
                 <div key={key} className="flex items-center justify-between group">
                   <div className="flex-1">
-                    <p className="font-semibold text-slate-200 mb-1 group-hover:text-blue-400 transition-colors">{key === 'autoFix' ? 'Auto-Fix Suggestions' : 'Deep Debug Mode'}</p>
-                    <p className="text-xs text-slate-500 leading-relaxed">{key === 'autoFix' ? 'Automatically apply non-breaking fixes and style improvements' : 'Perform exhaustive analysis of logic errors and complex edge cases'}</p>
+                    <p id={`${key}-label`} className="font-semibold text-slate-200 mb-1 group-hover:text-blue-400 transition-colors">{key === 'autoFix' ? 'Automatic Refactor Preview' : 'Deep Debug Mode'}</p>
+                    <p className="text-xs text-slate-500 leading-relaxed">{key === 'autoFix' ? 'Prepare a diff for the first low-severity style fix after Analyze' : 'Trace execution paths and edge cases when you run Debug'}</p>
                   </div>
-                  <button onClick={() => onUpdate(key, !settings[key])} className={cn('w-12 h-6 rounded-full transition-all duration-300 relative shrink-0 ml-4', settings[key] ? 'bg-blue-600 shadow-[0_0_15px_rgba(37,99,235,0.4)]' : 'bg-slate-800')}>
+                  <button role="switch" aria-labelledby={`${key}-label`} aria-checked={settings[key]} onClick={() => onUpdate(key, !settings[key])} className={cn('w-12 h-6 rounded-full transition-all duration-300 relative shrink-0 ml-4', settings[key] ? 'bg-blue-600 shadow-[0_0_15px_rgba(37,99,235,0.4)]' : 'bg-slate-800')}>
                     <motion.div animate={{ x: settings[key] ? 26 : 2 }} transition={{ type: 'spring', stiffness: 500, damping: 30 }} className="absolute top-1 left-0 w-4 h-4 bg-white rounded-full shadow-sm" />
                   </button>
                 </div>
               ))}
             </div>
-            <div className="p-8 bg-slate-900/40 border-t border-border-subtle flex justify-end gap-3"><button onClick={onClose} className="btn-primary px-8">Save Preferences</button></div>
+            <div className="p-8 bg-slate-900/40 border-t border-border-subtle flex justify-end gap-3"><button onClick={onClose} className="btn-primary px-8">Done</button></div>
           </motion.div>
         </div>
       )}
