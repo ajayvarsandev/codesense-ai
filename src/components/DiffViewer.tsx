@@ -1,7 +1,32 @@
-import * as diff from 'diff';
-import { cn } from '../lib/utils';
+import { useMemo } from 'react';
+import { diffLines } from 'diff';
 
 export function DiffViewer({ original, modified }: { original: string; modified: string }) {
-  const diffs = diff.diffLines(original, modified);
-  return <div className="h-full overflow-auto bg-[#020617] font-mono text-[13px] p-8 space-y-0.5">{diffs.map((part, index) => <div key={index} className={cn('whitespace-pre-wrap px-4 py-0.5 transition-colors', part.added ? 'bg-green-500/10 text-green-400 border-l-4 border-green-500/50' : part.removed ? 'bg-red-500/10 text-red-400 border-l-4 border-red-500/50 line-through opacity-60' : 'text-slate-500 opacity-80')}>{part.value}</div>)}</div>;
+  const rows = useMemo(() => {
+    let before = 0;
+    let after = 0;
+    return diffLines(original.replace(/\r\n?/g, '\n'), modified.replace(/\r\n?/g, '\n')).flatMap(part => {
+      const kind = part.added ? 'added' : part.removed ? 'removed' : 'context';
+      return part.value.replace(/\n$/, '').split('\n').map(text => ({
+        text, kind,
+        before: part.added ? undefined : ++before,
+        after: part.removed ? undefined : ++after,
+      }));
+    });
+  }, [original, modified]);
+
+  return (
+    <div className="code-scroll" role="region" aria-label="Refactor diff" tabIndex={0}>
+      <div className="diff-code">
+        {rows.map((row, index) => (
+          <div className="diff-line" data-kind={row.kind} key={index}>
+            <span aria-hidden="true">{row.before}</span>
+            <span aria-hidden="true">{row.after}</span>
+            <span aria-label={row.kind === 'context' ? undefined : row.kind}>{row.kind === 'added' ? '+' : row.kind === 'removed' ? '−' : ' '}</span>
+            <code>{row.text}</code>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }
