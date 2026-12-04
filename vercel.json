@@ -4,17 +4,17 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.js": {
-      "includeFiles": ["dist/server.js"]
+      "includeFiles": "build/server.js"
     }
   },
   "rewrites": [
     {
-      "source": "/auth/callback",
-      "destination": "/api"
+      "source": "/api/:path*",
+      "destination": "/api/index.js"
     },
     {
-      "source": "/auth/callback/",
-      "destination": "/api"
+      "source": "/auth/callback",
+      "destination": "/api/index.js"
     }
   ]
 }

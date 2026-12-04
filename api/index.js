@@ -1,13 +1,11 @@
-let app;
 let appPromise;
 
 export default async (req, res) => {
   try {
     if (!appPromise) {
-      console.log("Initializing app...");
-      appPromise = import("../dist/server.js").then(({ default: createApp }) => createApp());
+      appPromise = import("../build/server.js").then(({ default: createApp }) => createApp());
     }
-    app = await appPromise;
+    const app = await appPromise;
     return app(req, res);
   } catch (error) {
     console.error("Server error:", error);

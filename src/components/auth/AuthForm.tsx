@@ -1,27 +1,32 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Mail, Lock, User, ArrowRight, Loader2, Chrome } from 'lucide-react';
-import { cn } from '../../lib/utils';
+import type { User as Account } from '../../types';
 
-const readResponse = async (response: Response) => {
-  const text = await response.text();
-  try {
-    return text ? JSON.parse(text) : {};
-  } catch {
-    return { error: text || `Server error: ${response.status}` };
-  }
-};
+const readResponse = (response: Response) => response.json().catch(() => null);
 
 interface AuthFormProps {
   mode: 'login' | 'register';
-  onSuccess: (user: any) => void;
+  onSuccess: (user: Account) => void;
   onToggleMode: () => void;
 }
 
 export const AuthForm = ({ mode, onSuccess, onToggleMode }: AuthFormProps) => {
   const [formData, setFormData] = useState({ name: '', email: '', password: '' });
   const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => {
+    const status = new URLSearchParams(window.location.search).get('google_login');
+    if (status === 'account_exists') return 'An account already uses this email. Sign in with your password.';
+    if (status === 'failed') return 'Google sign-in could not be completed. Please try again.';
+    return null;
+  });
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('google_login')) return;
+    url.searchParams.delete('google_login');
+    window.history.replaceState(window.history.state, '', url);
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -38,11 +43,11 @@ export const AuthForm = ({ mode, onSuccess, onToggleMode }: AuthFormProps) => {
       });
 
       const data = await readResponse(response);
-      if (!response.ok) throw new Error(data.error || 'Authentication failed');
+      if (!response.ok || !data?.user) throw new Error(data?.error || 'Authentication failed');
       
       onSuccess(data.user);
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed');
     } finally {
       setIsLoading(false);
     }
@@ -53,40 +58,14 @@ export const AuthForm = ({ mode, onSuccess, onToggleMode }: AuthFormProps) => {
     setError(null);
     try {
       const response = await fetch('/api/auth/external/url');
-      if (!response.ok) {
-        const errorData = await readResponse(response);
-        throw new Error(errorData.error || `Server error: ${response.status}`);
-      }
-      
-      const { url } = await readResponse(response);
-      
-      const authWindow = window.open(url, 'google_auth', 'width=600,height=700');
-      
-      if (!authWindow) {
-        setError('Popup blocked. Please allow popups to login with Google.');
-      }
-    } catch (err: any) {
-      console.error('Google login failed:', err);
-      setError(`Google login failed: ${err.message}`);
-    } finally {
+      const data = await readResponse(response);
+      if (!response.ok || typeof data?.url !== 'string') throw new Error(data?.error || 'Google sign-in failed');
+      window.location.assign(data.url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google sign-in failed');
       setIsLoading(false);
     }
   };
-
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        // Fetch user data after successful OAuth
-        fetch('/api/auth/me')
-          .then(readResponse)
-          .then(data => {
-            if (data.user) onSuccess(data.user);
-          });
-      }
-    };
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [onSuccess]);
 
   return (
     <div className="w-full max-w-md mx-auto p-8">
@@ -201,6 +180,7 @@ export const AuthForm = ({ mode, onSuccess, onToggleMode }: AuthFormProps) => {
           <div className="flex flex-col gap-4">
             <button 
               type="button"
+              disabled={isLoading}
               onClick={handleGoogleLogin}
               className="flex items-center justify-center gap-3 py-3.5 bg-slate-900/50 hover:bg-slate-800 border border-white/5 rounded-2xl text-sm font-semibold text-slate-300 transition-all active:scale-[0.98]"
             >

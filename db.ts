@@ -1,60 +1,42 @@
+import 'dotenv/config';
 import pg from 'pg';
-import dotenv from 'dotenv';
-import net from 'net';
 
-dotenv.config();
+const connectionString = process.env.DATABASE_URL?.trim();
+let pool: pg.Pool | undefined;
+let initialization: Promise<void> | undefined;
 
-const { Pool } = pg;
-
-if (!process.env.DATABASE_URL) {
-  console.error('CRITICAL: DATABASE_URL environment variable is missing.');
-  console.error('Please add it to your environment variables.');
+function createPool(url: string) {
+  const host = new URL(url).hostname;
+  const isSupabase = host.endsWith('.supabase.co') || host.endsWith('.pooler.supabase.com');
+  const database = new pg.Pool({
+    connectionString: url,
+    ssl: isSupabase || undefined,
+    connectionTimeoutMillis: 10000,
+  });
+  database.on('error', error => {
+    console.error('Idle PostgreSQL connection failed:', error.message);
+  });
+  return database;
 }
 
-const rawUrl = process.env.DATABASE_URL || '';
-const cleanUrl = rawUrl.trim().replace(/^["']|["']$/g, '').trim();
+export async function query<T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string, params?: unknown[]) {
+  if (!connectionString) throw new Error('DATABASE_URL is required');
+  pool ??= createPool(connectionString);
 
-if (cleanUrl && !cleanUrl.startsWith('postgres')) {
-  console.error('CRITICAL: DATABASE_URL does not start with postgresql://');
-}
+  initialization ??= pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(255) NOT NULL,
+      email VARCHAR(255) UNIQUE NOT NULL,
+      password VARCHAR(255),
+      google_id VARCHAR(255) UNIQUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `).then(() => undefined).catch(error => {
+    initialization = undefined;
+    throw error;
+  });
 
-// Supabase IPv6 Fix: Force IPv4 if using the direct port 5432
-const isSupabaseDirect = cleanUrl.includes('supabase.co') && cleanUrl.includes(':5432');
-
-const pool = new Pool({
-  connectionString: cleanUrl,
-  ssl: cleanUrl.includes('supabase.co') ? { rejectUnauthorized: false } : false,
-  connectionTimeoutMillis: 10000,
-  // Force IPv4 for Supabase direct connections to bypass IPv6 resolution issues
-  // @ts-ignore - stream is supported in pg Client options
-  stream: isSupabaseDirect ? (prop: any) => {
-    return net.connect({ port: prop.port, host: prop.host, family: 4 });
-  } : undefined
-});
-
-export const query = (text: string, params?: any[]) => pool.query(text, params);
-
-export async function initDb() {
-  if (!process.env.DATABASE_URL) return;
-  
-  try {
-    const client = await pool.connect();
-    console.log('Successfully connected to PostgreSQL');
-    
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        name VARCHAR(255) NOT NULL,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        password VARCHAR(255),
-        google_id VARCHAR(255) UNIQUE,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
-    client.release();
-    console.log('Database schema verified/initialized');
-  } catch (err) {
-    console.error('Error initializing database connection:', err);
-    console.error('Check if your DATABASE_URL is correct and accessible.');
-  }
+  await initialization;
+  return pool.query<T>(sql, params);
 }

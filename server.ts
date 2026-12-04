@@ -1,330 +1,251 @@
-import express from "express";
-import path from "path";
-import { fileURLToPath } from "url";
-import { createServer as createViteServer } from "vite";
-import bcrypt from "bcrypt";
-import jwt from "jsonwebtoken";
-import cookieParser from "cookie-parser";
-import dotenv from "dotenv";
-import { initDb, query } from "./db.js";
-import { analyzeCode, debugCode } from "./src/services/geminiService.js";
+import 'dotenv/config';
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import bcrypt from 'bcrypt';
+import cookieParser from 'cookie-parser';
+import express, { type CookieOptions, type ErrorRequestHandler, type Request, type RequestHandler, type Response } from 'express';
+import jwt from 'jsonwebtoken';
+import { query } from './db.js';
+import { analyzeCode, debugCode } from './src/services/geminiService.js';
+import type { User } from './src/types.js';
 
-dotenv.config();
+const serverPath = fileURLToPath(import.meta.url);
+const isBuiltServer = path.extname(serverPath) === '.js';
+const isVercel = process.env.VERCEL === '1';
+const isProduction = isBuiltServer || isVercel || process.env.NODE_ENV === 'production';
+const port = Number(process.env.PORT) || 3000;
+const jwtSecret = process.env.JWT_SECRET?.trim();
+const appUrl = process.env.APP_URL?.trim();
+const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+const sessionLifetime = 7 * 24 * 60 * 60;
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const PORT = Number(process.env.PORT) || 3000;
-const isProduction = process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
-const JWT_SECRET = (process.env.JWT_SECRET || "fallback-secret").trim().replace(/^["']|["']$/g, "").trim();
-const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || "").trim().replace(/^["']|["']$/g, "").trim();
-const GOOGLE_CLIENT_SECRET = (process.env.GOOGLE_CLIENT_SECRET || "").trim().replace(/^["']|["']$/g, "").trim();
-
-if (!process.env.APP_URL) {
-  console.warn("WARNING: APP_URL is not set. This is required for OAuth redirects to work correctly.");
+function cookieOptions(req: Request): CookieOptions {
+  return {
+    httpOnly: true,
+    secure: isVercel || req.secure || appUrl?.startsWith('https://') === true,
+    sameSite: 'lax',
+    path: '/',
+  };
 }
 
-async function createApp() {
+function isUniqueViolation(error: unknown) {
+  return error instanceof Error && 'code' in error && error.code === '23505';
+}
+
+export default async function createApp() {
+  if (!jwtSecret) throw new Error('JWT_SECRET is required');
+  const secret = jwtSecret;
   const app = express();
-  app.use(express.json());
-  app.use(cookieParser());
+  app.use(express.json({ limit: '1mb' }));
+  app.use(cookieParser(secret));
 
-  // Initialize DB
-  await initDb();
-
-  // --- Debug Endpoint ---
-  app.get("/api/debug/health", async (req, res) => {
-    let dbStatus = "Checking...";
-    const dbUrl = (process.env.DATABASE_URL || "").trim().replace(/^["']|["']$/g, "").trim();
-    
-    try {
-      if (!dbUrl) {
-        dbStatus = "Error: DATABASE_URL is missing from Secrets panel ❌";
-      } else if (!dbUrl.startsWith("postgres")) {
-        dbStatus = "Error: DATABASE_URL must start with 'postgresql://' ❌";
-      } else {
-        await query("SELECT 1");
-        dbStatus = "Connected ✅";
-      }
-    } catch (err: any) {
-      dbStatus = `Error: ${err.message} ❌ (URL starts with: ${dbUrl.substring(0, 10)}...)`;
-    }
-
-    res.json({
-      database: dbStatus,
-      env_check: {
-        has_db_url: !!process.env.DATABASE_URL,
-        has_google_id: !!process.env.GOOGLE_CLIENT_ID,
-        has_google_secret: !!process.env.GOOGLE_CLIENT_SECRET,
-      },
-      google_client_id: GOOGLE_CLIENT_ID ? `${GOOGLE_CLIENT_ID.substring(0, 10)}... ✅` : "Missing ❌",
-      google_client_secret: GOOGLE_CLIENT_SECRET ? "Present ✅" : "Missing ❌",
-      jwt_secret: JWT_SECRET !== "fallback-secret" ? "Present ✅" : "Using Fallback ⚠️",
-      app_url: process.env.APP_URL || "Auto-detecting ℹ️",
-      node_env: process.env.NODE_ENV || "development"
+  function startSession(req: Request, res: Response, user: User) {
+    const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, secret, {
+      expiresIn: sessionLifetime,
     });
+    res.cookie('token', token, { ...cookieOptions(req), maxAge: sessionLifetime * 1000 });
+  }
+
+  function currentUser(req: Request): User | null {
+    const token = req.cookies.token;
+    if (typeof token !== 'string') return null;
+    try {
+      const payload = jwt.verify(token, secret, { algorithms: ['HS256'], maxAge: sessionLifetime });
+      if (typeof payload === 'string' || typeof payload.id !== 'number' ||
+          typeof payload.name !== 'string' || typeof payload.email !== 'string') return null;
+      return { id: payload.id, name: payload.name, email: payload.email };
+    } catch {
+      return null;
+    }
+  }
+
+  const requireSession: RequestHandler = (req, res, next) => {
+    if (!currentUser(req)) return res.status(401).json({ error: 'Sign in to review code' });
+    next();
+  };
+
+  app.get('/api/debug/health', async (_req, res) => {
+    try {
+      await query('SELECT 1');
+      res.json({ database: 'connected' });
+    } catch {
+      res.status(503).json({ database: 'unavailable' });
+    }
   });
 
-  // --- Auth Middleware ---
-  const authenticateToken = (req: any, res: any, next: any) => {
-    const token = req.cookies.token;
-    if (!token) return res.status(401).json({ error: "Unauthorized" });
-
-    jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
-      if (err) return res.status(403).json({ error: "Forbidden" });
-      req.user = user;
-      next();
-    });
-  };
-
-  const getCookieOptions = (req: any) => {
-    const isSecure = req.secure || req.get("x-forwarded-proto") === "https";
-    return {
-      httpOnly: true,
-      secure: isSecure,
-      sameSite: isSecure ? "none" as const : "lax" as const,
-    };
-  };
-
-  // --- Auth API Routes ---
-
-  // Register
-  app.post("/api/auth/register", async (req, res) => {
-    const { name, email, password } = req.body;
-    if (!name || !email || !password) {
-      return res.status(400).json({ error: "Missing required fields" });
+  app.post('/api/auth/register', async (req, res) => {
+    const { name, email, password } = req.body ?? {};
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 255 ||
+        typeof email !== 'string' || email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        typeof password !== 'string' || !password || Buffer.byteLength(password) > 72) {
+      return res.status(400).json({ error: 'Enter a valid name and email and a password of at most 72 bytes' });
     }
 
     try {
       const hashedPassword = await bcrypt.hash(password, 10);
-      const result = await query(
-        "INSERT INTO users (name, email, password) VALUES ($1, $2, $3) RETURNING id, name, email",
-        [name, email, hashedPassword]
+      const { rows: [user] } = await query<User>(
+        'INSERT INTO users (name, email, password) VALUES ($1, $2, $3) RETURNING id, name, email',
+        [name.trim(), email, hashedPassword],
       );
-      const user = result.rows[0];
-      const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET);
-
-      res.cookie("token", token, getCookieOptions(req));
+      startSession(req, res, user);
       res.json({ user });
-    } catch (err: any) {
-      if (err.code === "23505") {
-        return res.status(400).json({ error: "Email already exists" });
-      }
-      console.error(err);
-      res.status(500).json({ error: "Internal server error" });
+    } catch (error) {
+      if (isUniqueViolation(error)) return res.status(400).json({ error: 'Email already exists' });
+      console.error('Registration failed:', error);
+      res.status(500).json({ error: 'Unable to create account' });
     }
   });
 
-  // Login
-  app.post("/api/auth/login", async (req, res) => {
-    const { email, password } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ error: "Missing required fields" });
+  app.post('/api/auth/login', async (req, res) => {
+    const { email, password } = req.body ?? {};
+    if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) {
+      return res.status(400).json({ error: 'Enter your email and password' });
     }
 
     try {
-      const result = await query("SELECT * FROM users WHERE email = $1", [email]);
-      const user = result.rows[0];
-
-      if (!user || !user.password) {
-        return res.status(400).json({ error: "Invalid credentials" });
+      const { rows: [account] } = await query<User & { password: string | null }>(
+        'SELECT id, name, email, password FROM users WHERE email = $1', [email],
+      );
+      if (!account?.password || !(await bcrypt.compare(password, account.password))) {
+        return res.status(400).json({ error: 'Invalid credentials' });
       }
 
-      const validPassword = await bcrypt.compare(password, user.password);
-      if (!validPassword) {
-        return res.status(400).json({ error: "Invalid credentials" });
-      }
-
-      const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET);
-      res.cookie("token", token, getCookieOptions(req));
-      res.json({ user: { id: user.id, name: user.name, email: user.email } });
-    } catch (err) {
-      console.error(err);
-      res.status(500).json({ error: "Internal server error" });
+      const { id, name, email: accountEmail } = account;
+      const user = { id, name, email: accountEmail };
+      startSession(req, res, user);
+      res.json({ user });
+    } catch (error) {
+      console.error('Login failed:', error);
+      res.status(500).json({ error: 'Unable to sign in' });
     }
   });
 
-  // Logout
-  app.post("/api/auth/logout", (req, res) => {
-    res.clearCookie("token", getCookieOptions(req));
-    res.json({ message: "Logged out" });
+  app.post('/api/auth/logout', (req, res) => {
+    res.clearCookie('token', cookieOptions(req));
+    res.json({ message: 'Logged out' });
   });
 
-  // Get current user
-  app.get("/api/auth/me", (req: any, res) => {
-    const token = req.cookies.token;
-    if (!token) return res.json({ user: null });
+  app.get('/api/auth/me', (req, res) => {
+    res.set('Cache-Control', 'no-store').json({ user: currentUser(req) });
+  });
 
-    jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
-      if (err) return res.json({ user: null });
-      res.json({ user });
+  const googleBaseUrl = appUrl || (isProduction ? undefined : `http://localhost:${port}`);
+  const redirectUri = googleBaseUrl && `${googleBaseUrl.replace(/\/+$/, '')}/auth/callback`;
+  const googleStateCookie = 'google_oauth_state';
+
+  app.get('/api/auth/external/url', (req, res) => {
+    if (!googleClientId || !googleClientSecret || !redirectUri) {
+      return res.status(503).json({ error: 'Google sign-in is not configured' });
+    }
+
+    const state = randomBytes(32).toString('base64url');
+    res.cookie(googleStateCookie, state, {
+      ...cookieOptions(req), path: '/auth/callback', signed: true, maxAge: 10 * 60 * 1000,
     });
+    const params = new URLSearchParams({
+      client_id: googleClientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email',
+      state,
+    });
+    res.set('Cache-Control', 'no-store').json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params}` });
   });
 
-  // --- OAuth API Routes (Google) ---
-
-  const getRedirectUri = (req: any) => {
-    let baseUrl = (process.env.APP_URL || "").trim().replace(/^["']|["']$/g, "").trim();
-    
-    // Auto-detect if not provided or empty
-    if (!baseUrl) {
-      const host = req.get('x-forwarded-host') || req.get('host');
-      const protocol = req.get('x-forwarded-proto') || (req.secure ? 'https' : 'http');
-      baseUrl = `${protocol}://${host}`;
+  app.get('/auth/callback', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.clearCookie(googleStateCookie, { ...cookieOptions(req), path: '/auth/callback' });
+    const { code, state } = req.query;
+    if (typeof state !== 'string' || state !== req.signedCookies[googleStateCookie] ||
+        typeof code !== 'string' || !code || !googleClientId || !googleClientSecret || !redirectUri) {
+      return res.redirect('/?google_login=failed');
     }
-
-    if (baseUrl.endsWith('/')) {
-      baseUrl = baseUrl.slice(0, -1);
-    }
-    return `${baseUrl}/auth/callback`;
-  };
-
-  app.get("/api/auth/external/url", (req, res) => {
-    try {
-      if (!GOOGLE_CLIENT_ID) {
-        return res.status(500).json({ error: "Google OAuth is not configured on the server" });
-      }
-
-      const redirectUri = getRedirectUri(req);
-      console.log(`[OAuth Debug] Generating Auth URL with redirect_uri: ${redirectUri}`);
-      const params = new URLSearchParams({
-        client_id: GOOGLE_CLIENT_ID,
-        redirect_uri: redirectUri,
-        response_type: "code",
-        scope: "https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email",
-        access_type: "offline",
-        prompt: "consent",
-      });
-      const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
-      return res.json({ url: authUrl });
-    } catch (err) {
-      console.error("OAuth URL error:", err);
-      return res.status(500).json({ error: "Unable to initialize Google login" });
-    }
-  });
-
-  app.get(["/auth/callback", "/auth/callback/"], async (req, res) => {
-    const { code } = req.query;
-    if (!code) return res.status(400).send("No code provided");
 
     try {
-      const redirectUri = getRedirectUri(req);
-      const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
-          code: code as string,
-          client_id: GOOGLE_CLIENT_ID,
-          client_secret: GOOGLE_CLIENT_SECRET,
-          redirect_uri: redirectUri,
-          grant_type: "authorization_code",
+          code, client_id: googleClientId, client_secret: googleClientSecret,
+          redirect_uri: redirectUri, grant_type: 'authorization_code',
         }),
+        signal: AbortSignal.timeout(10000),
       });
+      if (!tokenResponse.ok) throw new Error(`Google token request returned ${tokenResponse.status}`);
+      const { access_token: accessToken } = await tokenResponse.json();
+      if (typeof accessToken !== 'string' || !accessToken) throw new Error('Google did not return an access token');
 
-      const { access_token } = await tokenResponse.json();
-      const userResponse = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-        headers: { Authorization: `Bearer ${access_token}` },
+      const profileResponse = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(10000),
       });
-      const googleUser = await userResponse.json();
-
-      // Find or create user
-      let userResult = await query("SELECT * FROM users WHERE google_id = $1 OR email = $2", [googleUser.id, googleUser.email]);
-      let user = userResult.rows[0];
-
-      if (!user) {
-        userResult = await query(
-          "INSERT INTO users (name, email, google_id) VALUES ($1, $2, $3) RETURNING id, name, email",
-          [googleUser.name, googleUser.email, googleUser.id]
-        );
-        user = userResult.rows[0];
-      } else if (!user.google_id) {
-        await query("UPDATE users SET google_id = $1 WHERE id = $2", [googleUser.id, user.id]);
+      if (!profileResponse.ok) throw new Error(`Google profile request returned ${profileResponse.status}`);
+      const profile = await profileResponse.json();
+      if (profile.verified_email !== true || typeof profile.id !== 'string' || !profile.id ||
+          typeof profile.email !== 'string' || !profile.email) {
+        return res.redirect('/?google_login=failed');
       }
 
-      const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET);
-      res.cookie("token", token, getCookieOptions(req));
+      const { rows: [existingUser] } = await query<User>(
+        'SELECT id, name, email FROM users WHERE google_id = $1', [profile.id],
+      );
+      const user = existingUser ?? (await query<User>(`
+        INSERT INTO users (name, email, google_id) VALUES ($1, $2, $3)
+        ON CONFLICT (google_id) DO UPDATE SET google_id = EXCLUDED.google_id
+        RETURNING id, name, email
+      `, [profile.name || profile.email, profile.email, profile.id])).rows[0];
 
-      res.send(`
-        <html>
-          <body>
-            <script>
-              if (window.opener) {
-                window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS' }, '*');
-                window.close();
-              } else {
-                window.location.href = '/';
-              }
-            </script>
-            <p>Authentication successful. This window should close automatically.</p>
-          </body>
-        </html>
-      `);
-    } catch (err) {
-      console.error(err);
-      res.status(500).send("OAuth failed");
+      startSession(req, res, user);
+      res.redirect('/');
+    } catch (error) {
+      if (isUniqueViolation(error)) return res.redirect('/?google_login=account_exists');
+      console.error('Google sign-in failed:', error);
+      res.redirect('/?google_login=failed');
     }
   });
 
-  // --- Gemini API Routes ---
-  app.post("/api/analyze", authenticateToken, async (req: any, res) => {
-    try {
-      const { code, fileName } = req.body;
-      if (!code || !fileName) {
-        return res.status(400).json({ error: "Missing code or fileName" });
+  for (const [endpoint, reviewCode] of [['/api/analyze', analyzeCode], ['/api/debug', debugCode]] as const) {
+    app.post(endpoint, requireSession, async (req, res) => {
+      const { code, fileName, options } = req.body ?? {};
+      if (typeof code !== 'string' || !code.trim() || typeof fileName !== 'string' || !fileName.trim()) {
+        return res.status(400).json({ error: 'Provide a non-empty source file to review' });
       }
-      const result = await analyzeCode(code, fileName);
-      res.json(result);
-    } catch (error: any) {
-      console.error("Analysis error:", error);
-      res.status(502).json({ error: "Code analysis service is unavailable. Check the Gemini API configuration." });
-    }
-  });
-
-  app.post("/api/debug", authenticateToken, async (req: any, res) => {
-    try {
-      const { code, fileName } = req.body;
-      if (!code || !fileName) {
-        return res.status(400).json({ error: "Missing code or fileName" });
+      try {
+        res.json(await reviewCode(code, fileName, options));
+      } catch (error) {
+        console.error('Code review failed:', error instanceof Error ? error.message : 'Unknown error');
+        res.status(502).json({ error: 'The code review service is unavailable. Check the Gemini API configuration or try again later.' });
       }
-      const result = await debugCode(code, fileName);
-      res.json(result);
-    } catch (error: any) {
-      console.error("Debug error:", error);
-      res.status(502).json({ error: "Debug service is unavailable. Check the Gemini API configuration." });
-    }
-  });
-
-  // --- Vite Middleware ---
-  if (!isProduction) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    app.get("*", (req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
+  app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found' }));
+  const handleBodyError: ErrorRequestHandler = (error, _req, res, next) => {
+    if (error.type === 'entity.too.large') return res.status(413).json({ error: 'The uploaded file is too large to review' });
+    if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON request' });
+    next(error);
+  };
+  app.use(handleBodyError);
+
+  if (isProduction) {
+    const distPath = path.resolve(path.dirname(serverPath), isBuiltServer ? '../dist' : 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => res.sendFile(path.join(distPath, 'index.html')));
+  } else {
+    const { createServer } = await import('vite');
+    const vite = await createServer({ server: { middlewareMode: true }, appType: 'spa' });
+    app.use(vite.middlewares);
+  }
   return app;
 }
 
-// For development: create and start listening
-async function startServer() {
-  const app = await createApp();
-  const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+if (!isVercel && process.argv[1] && path.resolve(process.argv[1]) === serverPath) {
+  createApp().then(app => {
+    app.listen(port, '0.0.0.0', () => console.log(`Server running on http://localhost:${port}`));
+  }).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
   });
-}
-
-// For Vercel: export the app creator
-export default createApp;
-
-// Start in development mode
-if (!isProduction) {
-  startServer().catch(console.error);
 }
